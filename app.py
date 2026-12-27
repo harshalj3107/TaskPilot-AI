@@ -99,23 +99,17 @@ def show_auth_page():
                 st.error("Enter your email and password.")
             else:
                 try:
-                    response = auth_client.auth.sign_up({
-                        "email": new_email.strip(),
-                        "password": new_password,
-                        "options": {
-                            "email_redirect_to": APP_URL,
-                        },
+                    response = auth_client.auth.sign_in_with_password({
+                        "email": email.strip(),
+                        "password": password,
                     })
 
                     if response.session:
                         save_auth_session(response.session)
-                        st.success("Account created successfully.")
+                        st.success("Login successful.")
                         st.rerun()
                     else:
-                        st.success(
-                            "Account created. Check your email for the "
-                            "confirmation link, then return here to log in."
-                        )
+                        st.error("Login failed. Please try again.")
 
                 except Exception as e:
                     st.error(f"Login error: {type(e).__name__}: {e}")
