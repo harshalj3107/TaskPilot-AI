@@ -1,5 +1,27 @@
+# Python
 .venv/
 __pycache__/
 *.pyc
+
+# Environment and secrets
 .env
+.env.*
+!.env.example
 .streamlit/secrets.toml
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs
+*.log
+
+# Test and coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# IDE
+.vscode/
+.idea/

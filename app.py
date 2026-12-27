@@ -14,10 +14,14 @@ from scheduler import (
     format_schedule,
 )
 
+from supabase import create_client
 from database import (
+    SUPABASE_URL,
+    SUPABASE_PUBLISHABLE_KEY,
+    validate_supabase_config,
     initialize_database,
     load_tasks,
-    save_tasks,
+    add_task,
     update_task,
     delete_task,
     search_tasks,
@@ -27,16 +31,200 @@ from database import (
     reset_scheduling_preferences,
 )
 
-
-# --------------------------------------------------
-# CONFIGURATION AND INITIALIZATION
-# --------------------------------------------------
-
 st.set_page_config(
     page_title="TaskPilot AI",
     page_icon="🚀",
     layout="wide",
 )
+
+# --------------------------------------------------
+# SUPABASE AUTHENTICATION
+# --------------------------------------------------
+
+def save_auth_session(auth_session):
+    """Save the authenticated user's tokens in this Streamlit session."""
+    if auth_session is None:
+        return
+
+    st.session_state["supabase_access_token"] = (
+        auth_session.access_token
+    )
+    st.session_state["supabase_refresh_token"] = (
+        auth_session.refresh_token
+    )
+
+
+def clear_auth_session():
+    """Clear authentication and user-specific application state."""
+    keys_to_clear = [
+        "supabase_access_token",
+        "supabase_refresh_token",
+        "tasks",
+        "plan",
+        "execution_output",
+        "voice_transcript",
+        "schedule_result",
+        "ai_duration_estimates",
+    ]
+
+    for key in keys_to_clear:
+        st.session_state.pop(key, None)
+
+
+def show_auth_page():
+    """Display login and registration forms."""
+    st.title("TaskPilot-AI")
+    st.subheader("Your personal productivity workspace")
+    st.write("Sign in or create an account to continue.")
+
+    login_tab, signup_tab = st.tabs(["Login", "Register"])
+
+    with login_tab:
+        with st.form("login_form"):
+            email = st.text_input("Email address", key="login_email")
+            password = st.text_input(
+                "Password",
+                type="password",
+                key="login_password",
+            )
+            login_clicked = st.form_submit_button(
+                "Login",
+                use_container_width=True,
+            )
+
+        if login_clicked:
+            if not email.strip() or not password:
+                st.error("Enter your email and password.")
+            else:
+                try:
+                    response = auth_client.auth.sign_in_with_password({
+                        "email": email.strip(),
+                        "password": password,
+                    })
+
+                    if response.session:
+                        save_auth_session(response.session)
+                        st.rerun()
+                    else:
+                        st.error("Login did not return an active session.")
+
+                except Exception:
+                    st.error(
+                        "Login failed. Check your email and password "
+                        "and try again."
+                    )
+
+    with signup_tab:
+        with st.form("signup_form"):
+            new_email = st.text_input(
+                "Email address",
+                key="signup_email",
+            )
+            new_password = st.text_input(
+                "Password",
+                type="password",
+                key="signup_password",
+            )
+            confirm_password = st.text_input(
+                "Confirm password",
+                type="password",
+                key="signup_confirm_password",
+            )
+            signup_clicked = st.form_submit_button(
+                "Create account",
+                use_container_width=True,
+            )
+
+        if signup_clicked:
+            if not new_email.strip():
+                st.error("Enter an email address.")
+            elif len(new_password) < 8:
+                st.error("Use a password with at least 8 characters.")
+            elif new_password != confirm_password:
+                st.error("The passwords do not match.")
+            else:
+                try:
+                    response = auth_client.auth.sign_up({
+                        "email": new_email.strip(),
+                        "password": new_password,
+                    })
+
+                    if response.session:
+                        save_auth_session(response.session)
+                        st.success("Account created successfully.")
+                        st.rerun()
+                    else:
+                        st.success(
+                            "Account created. Check your email for the "
+                            "confirmation link, then return here to log in."
+                        )
+
+                except Exception:
+                    st.error(
+                        "Registration failed. The email may already "
+                        "be registered, or the password may be invalid."
+                    )
+
+
+# Validate configuration and create a client for this Streamlit session.
+validate_supabase_config()
+
+auth_client = create_client(
+    SUPABASE_URL,
+    SUPABASE_PUBLISHABLE_KEY,
+)
+
+authenticated_user = None
+
+access_token = st.session_state.get("supabase_access_token")
+refresh_token = st.session_state.get("supabase_refresh_token")
+
+if access_token and refresh_token:
+    try:
+        auth_client.auth.set_session(
+            access_token,
+            refresh_token,
+        )
+
+        user_response = auth_client.auth.get_user()
+        authenticated_user = user_response.user
+
+        # Store tokens again in case the SDK refreshed the session.
+        current_session = auth_client.auth.get_session()
+
+        if current_session:
+            save_auth_session(current_session)
+
+    except Exception:
+        clear_auth_session()
+        authenticated_user = None
+
+
+# Stop here unless the user has authenticated.
+if authenticated_user is None:
+    show_auth_page()
+    st.stop()
+
+
+# The UUID comes from Supabase Auth, not from a user-entered value.
+supabase_client = auth_client
+user_id = str(authenticated_user.id)
+user_email = authenticated_user.email or ""
+
+# Only initialize and load data after authentication.
+initialize_database(supabase_client, user_id)
+
+if "tasks" not in st.session_state:
+    st.session_state.tasks = load_tasks(
+        supabase_client,
+        user_id,
+    )
+
+
+# --------------------------------------------------
+# CONFIGURATION AND INITIALIZATION
+# --------------------------------------------------
+
 
 
 # --------------------------------------------------
@@ -299,12 +487,11 @@ div[class*="st-key-delete_action_"] button:hover {
 # END PHASE 11.1
 
 
-load_dotenv()
+load_dotenv(override=True)
 
 api_key = os.getenv("SARVAM_API_KEY", "").strip()
 client = SarvamAI(api_subscription_key=api_key) if api_key else None
 
-initialize_database()
 
 
 # --------------------------------------------------
@@ -352,8 +539,6 @@ def format_duration(value):
 # SESSION STATE INITIALIZATION
 # --------------------------------------------------
 
-if "tasks" not in st.session_state:
-    st.session_state.tasks = load_tasks()
 
 if "plan" not in st.session_state:
     st.session_state.plan = ""
@@ -367,13 +552,6 @@ if "execution_output" not in st.session_state:
 if "voice_transcript" not in st.session_state:
     st.session_state.voice_transcript = ""
 
-if "next_task_id" not in st.session_state:
-    st.session_state.next_task_id = (
-        max(
-            (task["id"] for task in st.session_state.tasks),
-            default=0
-        ) + 1
-    )
 
 if "focus_end_time" not in st.session_state:
     st.session_state.focus_end_time = None
@@ -561,24 +739,30 @@ with st.container(border=True):
 
             else:
 
-                task_id = st.session_state.next_task_id
-
                 new_task = {
-                    "id": task_id,
                     "title": task_title.strip(),
                     "priority": priority,
                     "deadline": deadline,
                     "completed": False,
+                    "category": "Other",
                     "estimated_duration": estimated_duration,
                 }
 
-                st.session_state.tasks.append(new_task)
+                created_task = add_task(
+                    supabase_client,
+                    user_id,
+                    new_task,
+                )
 
-                st.session_state[f"task_done_{task_id}"] = False
+                st.session_state.tasks.append(created_task)
 
-                st.session_state.next_task_id += 1
+                st.session_state[
+                    f"task_done_{created_task['id']}"
+                ] = False
 
-                save_tasks(st.session_state.tasks)
+                st.session_state.task_success_message = True
+
+                st.rerun()
 
                 st.session_state.task_success_message = True
 
@@ -594,8 +778,10 @@ st.divider()
 # REFRESH TASKS FROM DATABASE
 # --------------------------------------------------
 
-st.session_state.tasks = load_tasks()
-
+st.session_state.tasks = load_tasks(
+    supabase_client,
+    user_id,
+)
 
 
 # --------------------------------------------------
@@ -774,7 +960,11 @@ else:
     )
 
     if search_keyword:
-        displayed_tasks = search_tasks(search_keyword)
+        displayed_tasks = search_tasks(
+            supabase_client,
+            user_id,
+            search_keyword,
+        )
     else:
         displayed_tasks = tasks.copy()
 
@@ -1129,17 +1319,17 @@ else:
                                 "Task title cannot be empty."
                             )
 
-                        else:
-
+                        else :
                             success = update_task(
-                                task_id,
-                                new_title.strip(),
-                                new_priority,
-                                new_deadline,
-                                new_completed,
-                                estimated_duration=(
-                                    new_estimated_duration
-                                )
+                                client=supabase_client,
+                                user_id=user_id,
+                                task_id=task_id,
+                                title=new_title.strip(),
+                                priority=new_priority,
+                                deadline=new_deadline,
+                                completed=new_completed,
+                                category=task.get("category", "Other"),
+                                estimated_duration=new_estimated_duration,
                             )
 
                             if success:
@@ -1174,11 +1364,18 @@ else:
                     use_container_width=True
                 ):
 
-                    success = delete_task(task_id)
+                    success = delete_task(
+                        supabase_client,
+                        user_id,
+                        task_id,
+                    )
 
                     if success:
 
-                        st.session_state.tasks = load_tasks()
+                        st.session_state.tasks = load_tasks(
+                            supabase_client,
+                            user_id,
+                        )
 
                         st.success(
                             "Task deleted successfully!"
@@ -1221,12 +1418,31 @@ else:
             use_container_width=True
         ):
 
+            failed_deletions = []
+
             for completed_id in completed_ids:
+                deleted = delete_task(
+                    supabase_client,
+                    user_id,
+                    completed_id,
+                )
 
-                delete_task(completed_id)
+                if not deleted:
+                    failed_deletions.append(completed_id)
 
-            st.session_state.tasks = load_tasks()
+            st.session_state.tasks = load_tasks(
+                supabase_client,
+                user_id,
+            )
 
+            if failed_deletions:
+                st.warning(
+                    f"{len(failed_deletions)} task(s) could not be deleted."
+                )
+            else:
+                st.success("Completed tasks cleared!")
+
+            st.rerun()
             st.success(
                 "Completed tasks cleared!"
             )
@@ -1264,7 +1480,10 @@ if st.button(
     type="primary"
 ):
 
-    saved_tasks = load_tasks()
+    saved_tasks = load_tasks(
+        supabase_client,
+        user_id,
+    )
 
     pending_tasks = [
         task for task in saved_tasks
@@ -1299,9 +1518,10 @@ if st.button(
                 # STEP 1: LOAD SCHEDULING PREFERENCES
                 # ------------------------------------------
 
-                scheduling_preferences = (
-                    get_scheduling_preferences()
-                )
+                scheduling_preferences = get_scheduling_preferences(
+                    supabase_client,
+                    user_id,
+                ) 
 
                 if not scheduling_preferences:
 
@@ -1454,6 +1674,8 @@ REQUIRED JSON FORMAT:
                             continue
 
                         saved = update_task(
+                            client=supabase_client,
+                            user_id=user_id,
                             task_id=task_id,
                             title=task["title"],
                             priority=task["priority"],
@@ -1469,10 +1691,13 @@ REQUIRED JSON FORMAT:
                                 f"for task {task_id}."
                             )
 
-                    # Reload tasks from SQLite so the scheduler
+                    # Reload tasks from Supabase so the scheduler
                     # receives the newly persisted estimates.
 
-                    reloaded_tasks = load_tasks()
+                    reloaded_tasks = load_tasks(
+                        supabase_client,
+                        user_id,
+                    )
 
                     st.session_state.tasks = reloaded_tasks
 
@@ -1579,7 +1804,7 @@ if st.session_state.schedule_result:
 
         st.subheader("🤖 AI Duration Estimates")
 
-        for task in load_tasks():
+        for task in st.session_state.tasks:
             if task["completed"]:
                 continue
 
@@ -2063,7 +2288,10 @@ st.write(
 
 try:
 
-    scheduling_preferences = get_scheduling_preferences()
+    scheduling_preferences = get_scheduling_preferences(
+        supabase_client,
+        user_id
+    )
 
     with st.form("scheduling_preferences_form"):
 
@@ -2149,7 +2377,9 @@ try:
         try:
 
             update_all_scheduling_preferences(
-                updated_preferences
+                supabase_client,
+                user_id,
+                updated_preferences,
             )
 
 
@@ -2172,7 +2402,10 @@ try:
 
         try:
 
-            reset_scheduling_preferences()
+            reset_scheduling_preferences(
+                supabase_client,
+                user_id,
+            )
 
             st.success(
                 "Scheduling preferences restored to defaults."
