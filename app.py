@@ -31,6 +31,8 @@ from database import (
     reset_scheduling_preferences,
 )
 
+APP_URL = "https://taskpilot-ai-3107.streamlit.app"
+
 st.set_page_config(
     page_title="TaskPilot AI",
     page_icon="🚀",
@@ -97,16 +99,23 @@ def show_auth_page():
                 st.error("Enter your email and password.")
             else:
                 try:
-                    response = auth_client.auth.sign_in_with_password({
-                        "email": email.strip(),
-                        "password": password,
+                    response = auth_client.auth.sign_up({
+                        "email": new_email.strip(),
+                        "password": new_password,
+                        "options": {
+                            "email_redirect_to": APP_URL,
+                        },
                     })
 
                     if response.session:
                         save_auth_session(response.session)
+                        st.success("Account created successfully.")
                         st.rerun()
                     else:
-                        st.error("Login did not return an active session.")
+                        st.success(
+                            "Account created. Check your email for the "
+                            "confirmation link, then return here to log in."
+                        )
 
                 except Exception:
                     st.error(
