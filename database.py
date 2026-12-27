@@ -1,26 +1,69 @@
-
+import os
 import sqlite3
 from datetime import date, datetime
 
+from dotenv import load_dotenv
+from supabase import create_client
+
+
+# --------------------------------------------------
+# SUPABASE CONFIGURATION
+# --------------------------------------------------
+
+load_dotenv(override=True)
+
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
+SUPABASE_KEY = (
+    os.getenv("SUPABASE_KEY", "").strip()
+    or os.getenv("SUPABASE_SECRET_KEY", "").strip()
+)
+
 DB_NAME = "taskpilot.db"
 
-# Used to distinguish an omitted duration from an explicit None.
+DAYS_OF_WEEK = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+]
+
 _UNSET = object()
 
 
-# --------------------------------------------------
-# DATABASE CONNECTION
-# --------------------------------------------------
-
 def get_connection():
-    connection = sqlite3.connect(DB_NAME)
-    connection.row_factory = sqlite3.Row
-    return connection
+    """Return the configured Supabase client."""
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise RuntimeError(
+            "Supabase configuration is missing. Check SUPABASE_URL "
+            "and SUPABASE_KEY in your .env file."
+        )
 
+    if SUPABASE_KEY.startswith("sb_publishable_"):
+        raise RuntimeError(
+            "The backend database client needs the Supabase Secret key, "
+            "not the Publishable key. Keep the Secret key only on the server."
+        )
+
+    return create_client(SUPABASE_URL, SUPABASE_KEY)
+
+
+# Create one client for this Python process.
+supabase = get_connection()
+
+
+# --------------------------------------------------
+# SHARED HELPERS
+# --------------------------------------------------
 
 def serialize_deadline(value):
     if value is None or value == "":
         return None
+
+    if isinstance(value, datetime):
+        return value.date().isoformat()
 
     if isinstance(value, date):
         return value.isoformat()
@@ -28,98 +71,97 @@ def serialize_deadline(value):
     return str(value)
 
 
+def _parse_deadline(value):
+    if not value:
+        return None
+
+    try:
+        return date.fromisoformat(str(value))
+    except (ValueError, TypeError):
+        return None
+
+
+def _task_from_row(row):
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "priority": row.get("priority"),
+        "deadline": _parse_deadline(row.get("deadline")),
+        "completed": bool(row.get("completed", False)),
+        "category": row.get("category") or "Other",
+        "estimated_duration": row.get("estimated_duration"),
+    }
+
+
+def _task_to_row(task):
+    return {
+        "id": int(task["id"]),
+        "title": task["title"],
+        "priority": task.get("priority"),
+        "deadline": serialize_deadline(task.get("deadline")),
+        "completed": bool(task.get("completed", False)),
+        "category": task.get("category") or "Other",
+        "estimated_duration": task.get("estimated_duration"),
+    }
+
+
+def _now():
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _default_preferences():
+    now = _now()
+    defaults = [
+        ("Monday", True, "09:00", "18:00", 60),
+        ("Tuesday", True, "09:00", "18:00", 60),
+        ("Wednesday", True, "09:00", "18:00", 60),
+        ("Thursday", True, "09:00", "18:00", 60),
+        ("Friday", True, "09:00", "18:00", 60),
+        ("Saturday", True, "09:00", "18:00", 60),
+        ("Sunday", False, None, None, 60),
+    ]
+
+    return [
+        {
+            "day_of_week": day,
+            "is_working_day": working,
+            "start_time": start,
+            "end_time": end,
+            "break_duration": duration,
+            "created_at": now,
+            "updated_at": now,
+        }
+        for day, working, start, end, duration in defaults
+    ]
+
+
 # --------------------------------------------------
 # INITIALIZE DATABASE
 # --------------------------------------------------
 
 def initialize_database():
-    connection = get_connection()
+    """
+    Ensure the seven default scheduling-preference rows exist.
+    The SQL tables themselves are created in the Supabase SQL Editor.
+    """
+    response = (
+        supabase.table("scheduling_preferences")
+        .select("day_of_week")
+        .execute()
+    )
 
-    try:
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS tasks (
-                id INTEGER PRIMARY KEY,
-                title TEXT NOT NULL,
-                priority TEXT,
-                deadline TEXT,
-                completed INTEGER DEFAULT 0,
-                category TEXT DEFAULT 'Other',
-                estimated_duration INTEGER DEFAULT NULL
-            )
-        """)
+    existing_days = {
+        row["day_of_week"]
+        for row in (response.data or [])
+    }
 
-        columns = [
-            row[1]
-            for row in connection.execute(
-                "PRAGMA table_info(tasks)"
-            ).fetchall()
-        ]
+    missing = [
+        row for row in _default_preferences()
+        if row["day_of_week"] not in existing_days
+    ]
 
-        # Migration: Add category to older databases.
-        if "category" not in columns:
-            connection.execute("""
-                ALTER TABLE tasks
-                ADD COLUMN category TEXT DEFAULT 'Other'
-            """)
-
-        # Phase 9: Add estimated duration.
-        if "estimated_duration" not in columns:
-            connection.execute("""
-                ALTER TABLE tasks
-                ADD COLUMN estimated_duration INTEGER DEFAULT NULL
-            """)
-
-        # Initialize scheduling preferences table.
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS scheduling_preferences (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                day_of_week TEXT NOT NULL UNIQUE,
-                is_working_day INTEGER NOT NULL DEFAULT 1,
-                start_time TEXT,
-                end_time TEXT,
-                break_duration INTEGER NOT NULL DEFAULT 60,
-                created_at TEXT,
-                updated_at TEXT
-            )
-        """)
-
-        # Insert default scheduling preferences.
-        now = datetime.now().isoformat(timespec="seconds")
-
-        default_preferences = [
-            ("Monday", 1, "09:00", "18:00", 60),
-            ("Tuesday", 1, "09:00", "18:00", 60),
-            ("Wednesday", 1, "09:00", "18:00", 60),
-            ("Thursday", 1, "09:00", "18:00", 60),
-            ("Friday", 1, "09:00", "18:00", 60),
-            ("Saturday", 1, "09:00", "18:00", 60),
-            ("Sunday", 0, None, None, 60)
-        ]
-
-        connection.executemany("""
-            INSERT OR IGNORE INTO scheduling_preferences (
-                day_of_week,
-                is_working_day,
-                start_time,
-                end_time,
-                break_duration,
-                created_at,
-                updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, [
-            (*preference, now, now)
-            for preference in default_preferences
-        ])
-
-        connection.commit()
-
-    except Exception:
-        connection.rollback()
-        raise
-
-    finally:
-        connection.close()
+    if missing:
+        supabase.table("scheduling_preferences").insert(missing).execute()
 
 
 # --------------------------------------------------
@@ -127,102 +169,37 @@ def initialize_database():
 # --------------------------------------------------
 
 def load_tasks():
-    connection = get_connection()
+    response = (
+        supabase.table("tasks")
+        .select("*")
+        .order("id")
+        .execute()
+    )
 
-    try:
-        rows = connection.execute(
-            "SELECT * FROM tasks ORDER BY id"
-        ).fetchall()
-
-        tasks = []
-
-        for row in rows:
-            deadline_value = row["deadline"]
-
-            try:
-                deadline = (
-                    date.fromisoformat(deadline_value)
-                    if deadline_value
-                    else None
-                )
-            except (ValueError, TypeError):
-                deadline = None
-
-            tasks.append({
-                "id": row["id"],
-                "title": row["title"],
-                "priority": row["priority"],
-                "deadline": deadline,
-                "completed": bool(row["completed"]),
-                "category": row["category"] or "Other",
-                "estimated_duration": row["estimated_duration"]
-            })
-
-        return tasks
-
-    finally:
-        connection.close()
+    return [_task_from_row(row) for row in (response.data or [])]
 
 
 # --------------------------------------------------
-# SAVE ALL TASKS
+# SAVE / UPSERT TASKS
 # --------------------------------------------------
 
 def save_tasks(tasks):
-    connection = get_connection()
+    """
+    Insert or update the supplied tasks.
 
-    try:
-        connection.executemany("""
-            INSERT INTO tasks (
-                id,
-                title,
-                priority,
-                deadline,
-                completed,
-                category,
-                estimated_duration
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+    This deliberately does not delete tasks omitted from the list.
+    The Streamlit app calls save_tasks when adding a task; deletions are
+    handled explicitly by delete_task().
+    """
+    if not tasks:
+        return
 
-            ON CONFLICT(id) DO UPDATE SET
-                title = excluded.title,
-                priority = excluded.priority,
-                deadline = excluded.deadline,
-                completed = excluded.completed,
-                category = excluded.category,
-                estimated_duration = excluded.estimated_duration
-        """, [
-            (
-                task["id"],
-                task["title"],
-                task["priority"],
-                serialize_deadline(task.get("deadline")),
-                int(task["completed"]),
-                task.get("category") or "Other",
-                task.get("estimated_duration")
-            )
-            for task in tasks
-        ])
+    rows = [_task_to_row(task) for task in tasks]
 
-        if tasks:
-            task_ids = [task["id"] for task in tasks]
-            placeholders = ",".join("?" for _ in task_ids)
-
-            connection.execute(
-                f"DELETE FROM tasks WHERE id NOT IN ({placeholders})",
-                task_ids
-            )
-        else:
-            connection.execute("DELETE FROM tasks")
-
-        connection.commit()
-
-    except Exception:
-        connection.rollback()
-        raise
-
-    finally:
-        connection.close()
+    supabase.table("tasks").upsert(
+        rows,
+        on_conflict="id"
+    ).execute()
 
 
 # --------------------------------------------------
@@ -236,60 +213,29 @@ def update_task(
     deadline,
     completed,
     category=None,
-    estimated_duration=_UNSET
+    estimated_duration=_UNSET,
 ):
-    connection = get_connection()
+    payload = {
+        "title": title,
+        "priority": priority,
+        "deadline": serialize_deadline(deadline),
+        "completed": bool(completed),
+    }
 
-    try:
-        if estimated_duration is _UNSET:
-            # Preserve duration when older callers omit the argument.
-            cursor = connection.execute("""
-                UPDATE tasks
-                SET title = ?,
-                    priority = ?,
-                    deadline = ?,
-                    completed = ?,
-                    category = COALESCE(?, category)
-                WHERE id = ?
-            """, (
-                title,
-                priority,
-                serialize_deadline(deadline),
-                int(completed),
-                category,
-                task_id
-            ))
+    if category is not None:
+        payload["category"] = category
 
-        else:
-            # Explicit None clears the estimated duration.
-            cursor = connection.execute("""
-                UPDATE tasks
-                SET title = ?,
-                    priority = ?,
-                    deadline = ?,
-                    completed = ?,
-                    category = COALESCE(?, category),
-                    estimated_duration = ?
-                WHERE id = ?
-            """, (
-                title,
-                priority,
-                serialize_deadline(deadline),
-                int(completed),
-                category,
-                estimated_duration,
-                task_id
-            ))
+    if estimated_duration is not _UNSET:
+        payload["estimated_duration"] = estimated_duration
 
-        connection.commit()
-        return cursor.rowcount > 0
+    response = (
+        supabase.table("tasks")
+        .update(payload)
+        .eq("id", int(task_id))
+        .execute()
+    )
 
-    except Exception:
-        connection.rollback()
-        raise
-
-    finally:
-        connection.close()
+    return bool(response.data)
 
 
 # --------------------------------------------------
@@ -297,23 +243,14 @@ def update_task(
 # --------------------------------------------------
 
 def delete_task(task_id):
-    connection = get_connection()
+    response = (
+        supabase.table("tasks")
+        .delete()
+        .eq("id", int(task_id))
+        .execute()
+    )
 
-    try:
-        cursor = connection.execute(
-            "DELETE FROM tasks WHERE id = ?",
-            (task_id,)
-        )
-
-        connection.commit()
-        return cursor.rowcount > 0
-
-    except Exception:
-        connection.rollback()
-        raise
-
-    finally:
-        connection.close()
+    return bool(response.data)
 
 
 # --------------------------------------------------
@@ -321,80 +258,46 @@ def delete_task(task_id):
 # --------------------------------------------------
 
 def search_tasks(keyword):
-    connection = get_connection()
+    response = (
+        supabase.table("tasks")
+        .select("*")
+        .ilike("title", f"%{keyword}%")
+        .order("id")
+        .execute()
+    )
 
-    try:
-        rows = connection.execute("""
-            SELECT * FROM tasks
-            WHERE title LIKE ?
-            ORDER BY id
-        """, (f"%{keyword}%",)).fetchall()
-
-        results = []
-
-        for row in rows:
-            try:
-                deadline = (
-                    date.fromisoformat(row["deadline"])
-                    if row["deadline"]
-                    else None
-                )
-            except (ValueError, TypeError):
-                deadline = None
-
-            results.append({
-                "id": row["id"],
-                "title": row["title"],
-                "priority": row["priority"],
-                "deadline": deadline,
-                "completed": bool(row["completed"]),
-                "category": row["category"] or "Other",
-                "estimated_duration": row["estimated_duration"]
-            })
-
-        return results
-
-    finally:
-        connection.close()
+    return [_task_from_row(row) for row in (response.data or [])]
 
 
 # --------------------------------------------------
-# PHASE 8 - SCHEDULING PREFERENCES
-# --------------------------------------------------
-
-DAYS_OF_WEEK = [
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-    "Sunday"
-]
-
-
-# --------------------------------------------------
-# VALIDATE SCHEDULING INPUTS
+# SCHEDULING PREFERENCES
 # --------------------------------------------------
 
 def validate_scheduling_preference(
     is_working_day,
     start_time,
     end_time,
-    break_duration
+    break_duration,
 ):
     if is_working_day not in (0, 1, False, True):
         raise ValueError("Invalid working day value.")
 
-    if not isinstance(break_duration, int) or isinstance(break_duration, bool):
+    if (
+        not isinstance(break_duration, int)
+        or isinstance(break_duration, bool)
+    ):
         raise ValueError("Break duration must be an integer.")
 
     if not 0 <= break_duration <= 1440:
-        raise ValueError("Break duration must be between 0 and 1440 minutes.")
+        raise ValueError(
+            "Break duration must be between 0 and 1440 minutes."
+        )
 
     if is_working_day:
         if not start_time or not end_time:
-            raise ValueError("Working days require start and end times.")
+            raise ValueError(
+                "Working days require start and end times."
+            )
 
         try:
             start = datetime.strptime(start_time, "%H:%M")
@@ -403,8 +306,9 @@ def validate_scheduling_preference(
             raise ValueError("Time must be in HH:MM format.")
 
         if end <= start:
-            raise ValueError("End time must be later than start time.")
-
+            raise ValueError(
+                "End time must be later than start time."
+            )
     else:
         start_time = None
         end_time = None
@@ -412,45 +316,28 @@ def validate_scheduling_preference(
     return start_time, end_time
 
 
-# --------------------------------------------------
-# GET ALL SCHEDULING PREFERENCES
-# --------------------------------------------------
-
 def get_scheduling_preferences():
-    connection = get_connection()
+    response = (
+        supabase.table("scheduling_preferences")
+        .select("*")
+        .execute()
+    )
 
-    try:
-        rows = connection.execute("""
-            SELECT *
-            FROM scheduling_preferences
-            ORDER BY
-                CASE day_of_week
-                    WHEN 'Monday' THEN 1
-                    WHEN 'Tuesday' THEN 2
-                    WHEN 'Wednesday' THEN 3
-                    WHEN 'Thursday' THEN 4
-                    WHEN 'Friday' THEN 5
-                    WHEN 'Saturday' THEN 6
-                    WHEN 'Sunday' THEN 7
-                END
-        """).fetchall()
+    rows = response.data or []
+    order = {day: index for index, day in enumerate(DAYS_OF_WEEK)}
 
-        return [dict(row) for row in rows]
+    return sorted(
+        rows,
+        key=lambda row: order.get(row["day_of_week"], len(order))
+    )
 
-    finally:
-        connection.close()
-
-
-# --------------------------------------------------
-# UPDATE ONE DAY'S SCHEDULING PREFERENCE
-# --------------------------------------------------
 
 def update_scheduling_preference(
     day_of_week,
     is_working_day,
     start_time=None,
     end_time=None,
-    break_duration=60
+    break_duration=60,
 ):
     day_of_week = str(day_of_week).strip().capitalize()
 
@@ -461,73 +348,55 @@ def update_scheduling_preference(
         is_working_day,
         start_time,
         end_time,
-        break_duration
+        break_duration,
     )
 
-    connection = get_connection()
+    response = (
+        supabase.table("scheduling_preferences")
+        .update({
+            "is_working_day": bool(is_working_day),
+            "start_time": start_time,
+            "end_time": end_time,
+            "break_duration": break_duration,
+            "updated_at": _now(),
+        })
+        .eq("day_of_week", day_of_week)
+        .execute()
+    )
 
-    try:
-        cursor = connection.execute("""
-            UPDATE scheduling_preferences
-            SET is_working_day = ?,
-                start_time = ?,
-                end_time = ?,
-                break_duration = ?,
-                updated_at = ?
-            WHERE day_of_week = ?
-        """, (
-            int(is_working_day),
-            start_time,
-            end_time,
-            break_duration,
-            datetime.now().isoformat(timespec="seconds"),
-            day_of_week
-        ))
-
-        connection.commit()
-        return cursor.rowcount > 0
-
-    except Exception:
-        connection.rollback()
-        raise
-
-    finally:
-        connection.close()
+    return bool(response.data)
 
 
 def update_all_scheduling_preferences(preferences):
     """
-    Atomically update all seven scheduling preferences.
+    Update all seven preferences in one upsert request.
 
-    Expected format:
-    {
-        "Monday": {
-            "is_working_day": True,
-            "start_time": "09:00",
-            "end_time": "18:00",
-            "break_duration": 60
-        },
-        ...
-    }
+    Supabase/PostgreSQL applies the request as one database statement.
     """
-
     if not isinstance(preferences, dict):
-        raise ValueError("Preferences must be supplied as a dictionary.")
+        raise ValueError(
+            "Preferences must be supplied as a dictionary."
+        )
 
-    normalized_preferences = {}
+    normalized = {}
 
     for day, settings in preferences.items():
-
         normalized_day = str(day).strip().capitalize()
 
         if normalized_day not in DAYS_OF_WEEK:
-            raise ValueError(f"Invalid day of the week: {day}")
+            raise ValueError(
+                f"Invalid day of the week: {day}"
+            )
 
-        if normalized_day in normalized_preferences:
-            raise ValueError(f"Duplicate preference for {normalized_day}.")
+        if normalized_day in normalized:
+            raise ValueError(
+                f"Duplicate preference for {normalized_day}."
+            )
 
         if not isinstance(settings, dict):
-            raise ValueError(f"Invalid settings for {normalized_day}.")
+            raise ValueError(
+                f"Invalid settings for {normalized_day}."
+            )
 
         is_working_day = settings.get("is_working_day")
         start_time = settings.get("start_time")
@@ -538,17 +407,19 @@ def update_all_scheduling_preferences(preferences):
             is_working_day,
             start_time,
             end_time,
-            break_duration
+            break_duration,
         )
 
-        normalized_preferences[normalized_day] = (
-            int(is_working_day),
-            start_time,
-            end_time,
-            break_duration
-        )
+        normalized[normalized_day] = {
+            "day_of_week": normalized_day,
+            "is_working_day": bool(is_working_day),
+            "start_time": start_time,
+            "end_time": end_time,
+            "break_duration": break_duration,
+            "updated_at": _now(),
+        }
 
-    missing_days = set(DAYS_OF_WEEK) - set(normalized_preferences)
+    missing_days = set(DAYS_OF_WEEK) - set(normalized)
 
     if missing_days:
         raise ValueError(
@@ -556,98 +427,136 @@ def update_all_scheduling_preferences(preferences):
             + ", ".join(sorted(missing_days))
         )
 
-    connection = get_connection()
+    rows = [normalized[day] for day in DAYS_OF_WEEK]
 
-    try:
-        now = datetime.now().isoformat(timespec="seconds")
+    supabase.table("scheduling_preferences").upsert(
+        rows,
+        on_conflict="day_of_week",
+    ).execute()
 
-        for day in DAYS_OF_WEEK:
+    return True
 
-            is_working, start, end, duration = (
-                normalized_preferences[day]
-            )
-
-            cursor = connection.execute("""
-                UPDATE scheduling_preferences
-                SET is_working_day = ?,
-                    start_time = ?,
-                    end_time = ?,
-                    break_duration = ?,
-                    updated_at = ?
-                WHERE day_of_week = ?
-            """, (
-                is_working,
-                start,
-                end,
-                duration,
-                now,
-                day
-            ))
-
-            if cursor.rowcount != 1:
-                raise RuntimeError(
-                    f"Could not update preferences for {day}."
-                )
-
-        connection.commit()
-        return True
-
-    except Exception:
-        connection.rollback()
-        raise
-
-    finally:
-        connection.close()
-
-
-
-# --------------------------------------------------
-# RESET SCHEDULING PREFERENCES
-# --------------------------------------------------
 
 def reset_scheduling_preferences():
-    connection = get_connection()
+    rows = _default_preferences()
+
+    # Preserve the original created_at values for existing rows.
+    existing_response = (
+        supabase.table("scheduling_preferences")
+        .select("day_of_week,created_at")
+        .execute()
+    )
+    created_at_by_day = {
+        row["day_of_week"]: row.get("created_at")
+        for row in (existing_response.data or [])
+    }
+
+    for row in rows:
+        old_created_at = created_at_by_day.get(row["day_of_week"])
+        if old_created_at:
+            row["created_at"] = old_created_at
+
+    supabase.table("scheduling_preferences").upsert(
+        rows,
+        on_conflict="day_of_week",
+    ).execute()
+
+    return True
+
+
+# --------------------------------------------------
+# ONE-TIME SQLITE -> SUPABASE DATA MIGRATION
+# --------------------------------------------------
+
+def migrate_sqlite_to_supabase(sqlite_path=DB_NAME):
+    """
+    Copy existing SQLite tasks and scheduling preferences to Supabase.
+
+    This function is intentionally separate from initialize_database().
+    Run it manually once after backing up taskpilot.db.
+    It upserts rows and does not delete the SQLite database.
+    """
+    if not os.path.exists(sqlite_path):
+        raise FileNotFoundError(
+            f"SQLite database not found: {sqlite_path}"
+        )
+
+    connection = sqlite3.connect(sqlite_path)
+    connection.row_factory = sqlite3.Row
 
     try:
-        now = datetime.now().isoformat(timespec="seconds")
+        table_names = {
+            row["name"]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
 
-        default_preferences = [
-            ("Monday", 1, "09:00", "18:00", 60),
-            ("Tuesday", 1, "09:00", "18:00", 60),
-            ("Wednesday", 1, "09:00", "18:00", 60),
-            ("Thursday", 1, "09:00", "18:00", 60),
-            ("Friday", 1, "09:00", "18:00", 60),
-            ("Saturday", 1, "09:00", "18:00", 60),
-            ("Sunday", 0, None, None, 60)
-        ]
+        migrated_tasks = 0
+        migrated_preferences = 0
 
-        connection.executemany("""
-            UPDATE scheduling_preferences
-            SET is_working_day = ?,
-                start_time = ?,
-                end_time = ?,
-                break_duration = ?,
-                updated_at = ?
-            WHERE day_of_week = ?
-        """, [
-            (
-                is_working,
-                start,
-                end,
-                duration,
-                now,
-                day
-            )
-            for day, is_working, start, end, duration
-            in default_preferences
-        ])
+        if "tasks" in table_names:
+            task_rows = connection.execute(
+                "SELECT * FROM tasks ORDER BY id"
+            ).fetchall()
 
-        connection.commit()
-        return True
+            tasks = []
+            for row in task_rows:
+                item = dict(row)
+                tasks.append({
+                    "id": int(item["id"]),
+                    "title": item["title"],
+                    "priority": item.get("priority"),
+                    "deadline": serialize_deadline(item.get("deadline")),
+                    "completed": bool(item.get("completed", 0)),
+                    "category": item.get("category") or "Other",
+                    "estimated_duration": item.get(
+                        "estimated_duration"
+                    ),
+                })
 
-    except Exception:
-        connection.rollback()
-        raise
+            if tasks:
+                supabase.table("tasks").upsert(
+                    tasks,
+                    on_conflict="id",
+                ).execute()
+                migrated_tasks = len(tasks)
+
+        if "scheduling_preferences" in table_names:
+            preference_rows = connection.execute(
+                "SELECT * FROM scheduling_preferences"
+            ).fetchall()
+
+            preferences = []
+            for row in preference_rows:
+                item = dict(row)
+                preferences.append({
+                    "day_of_week": item["day_of_week"],
+                    "is_working_day": bool(
+                        item.get("is_working_day", 0)
+                    ),
+                    "start_time": item.get("start_time"),
+                    "end_time": item.get("end_time"),
+                    "break_duration": item.get(
+                        "break_duration", 60
+                    ),
+                    "created_at": item.get("created_at"),
+                    "updated_at": item.get("updated_at"),
+                })
+
+            if preferences:
+                supabase.table(
+                    "scheduling_preferences"
+                ).upsert(
+                    preferences,
+                    on_conflict="day_of_week",
+                ).execute()
+                migrated_preferences = len(preferences)
+
+        return {
+            "tasks_migrated": migrated_tasks,
+            "preferences_migrated": migrated_preferences,
+        }
 
     finally:
         connection.close()
