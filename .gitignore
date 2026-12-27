@@ -1,38 +1,5 @@
-# Environment variables
-.env
-.env.*
-!.env.example
-
-# Python virtual environment
 .venv/
-venv/
-
-# Python cache
 __pycache__/
-*.py[cod]
-
-# Database files
-*.db
-*.sqlite
-*.sqlite3
-
-# Backups
-backups/
-phase7_checkpoint/
-*_backup*.py
-*_backup*.db
-*_checkpoint/
-
-# IDE settings
-.vscode/
-
-# Streamlit secrets
+*.pyc
+.env
 .streamlit/secrets.toml
-
-# Audio files
-*.wav
-*.mp3
-
-# OS files
-.DS_Store
-Thumbs.db
