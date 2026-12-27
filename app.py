@@ -117,11 +117,8 @@ def show_auth_page():
                             "confirmation link, then return here to log in."
                         )
 
-                except Exception:
-                    st.error(
-                        "Login failed. Check your email and password "
-                        "and try again."
-                    )
+                except Exception as e:
+                    st.error(f"Login error: {type(e).__name__}: {e}")
 
     with signup_tab:
         with st.form("signup_form"):
