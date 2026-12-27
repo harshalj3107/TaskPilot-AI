@@ -159,10 +159,9 @@ def show_auth_page():
                             "confirmation link, then return here to log in."
                         )
 
-                except Exception:
+                except Exception as e:
                     st.error(
-                        "Registration failed. The email may already "
-                        "be registered, or the password may be invalid."
+                        f"Registration failed: {type(e).__name__}: {e}"
                     )
 
 
@@ -489,7 +488,10 @@ div[class*="st-key-delete_action_"] button:hover {
 
 load_dotenv(override=True)
 
-api_key = os.getenv("SARVAM_API_KEY", "").strip()
+api_key = (
+    os.getenv("SARVAM_API_KEY")
+    or st.secrets.get("SARVAM_API_KEY", "")
+).strip()
 client = SarvamAI(api_subscription_key=api_key) if api_key else None
 
 
